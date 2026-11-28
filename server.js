@@ -1,4 +1,10 @@
-
+/*Vérification de la clé secrète.
+Protection contre les URL locales et privées.
+Gestion des redirections.
+Limite de 25 Mo par playlist.
+Délai maximal de réponse de 30 secondes.
+Limitation à 30 requêtes par minute et par adresse IP transmise par Cloudflare.
+*/
 'use strict';
 
 const express = require('express');
