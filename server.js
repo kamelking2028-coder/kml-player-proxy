@@ -16,14 +16,16 @@ const MAX_REDIRECTS = 5;
 const MAX_BYTES = 25 * 1024 * 1024;
 const REQUEST_TIMEOUT_MS = 30000;
 
+const RATE_WINDOW_MS = 60 * 1000;
+const RATE_LIMIT = 30;
+const requestCounts = new Map();
+
 if (!API_KEY || API_KEY.length < 24) {
   console.error(
-    'Configuration manquante : définissez KML_API_KEY (au moins 24 caractères) dans Render.'
+    'Configuration manquante : définissez KML_API_KEY dans Render.'
   );
   process.exit(1);
 }
-
-app.set('trust proxy', 1);
 
 app.use(cors({
   origin: true,
@@ -31,16 +33,40 @@ app.use(cors({
   allowedHeaders: ['Content-Type', 'X-KML-Key']
 }));
 
-app.use(express.urlencoded({ extended: false, limit: '4kb' }));
-app.use(express.json({ limit: '4kb' }));
+app.use(express.urlencoded({ extended: false, limit: '8kb' }));
+app.use(express.json({ limit: '8kb' }));
 
-const requestCounts = new Map();
-const RATE_WINDOW_MS = 60 * 1000;
-const RATE_LIMIT = 30;
+function constantTimeKeyMatch(received) {
+  if (typeof received !== 'string') return false;
 
-app.use('/api', (req, res, next) => {
+  const a = Buffer.from(received);
+  const b = Buffer.from(API_KEY);
+
+  return a.length === b.length && timingSafeEqual(a, b);
+}
+
+function requireApiKey(req, res, next) {
+  if (!constantTimeKeyMatch(req.get('x-kml-key'))) {
+    return res
+      .status(401)
+      .type('text/plain')
+      .send('Clé KML invalide ou absente.');
+  }
+
+  next();
+}
+
+// Cette fonction est exécutée seulement après vérification de la clé.
+function rateLimitApi(req, res, next) {
+  const forwardedIp = req.get('x-kml-client-ip');
+
+  const ip = (
+    typeof forwardedIp === 'string' && net.isIP(forwardedIp)
+  )
+    ? forwardedIp
+    : req.socket.remoteAddress || 'unknown';
+
   const now = Date.now();
-  const ip = req.ip || req.socket.remoteAddress || 'unknown';
 
   let bucket = requestCounts.get(ip);
 
@@ -64,26 +90,6 @@ app.use('/api', (req, res, next) => {
         requestCounts.delete(key);
       }
     }
-  }
-
-  next();
-});
-
-function constantTimeKeyMatch(received) {
-  if (typeof received !== 'string') return false;
-
-  const a = Buffer.from(received);
-  const b = Buffer.from(API_KEY);
-
-  return a.length === b.length && timingSafeEqual(a, b);
-}
-
-function requireApiKey(req, res, next) {
-  if (!constantTimeKeyMatch(req.get('x-kml-key'))) {
-    return res
-      .status(401)
-      .type('text/plain')
-      .send('Clé KML invalide ou absente.');
   }
 
   next();
@@ -153,7 +159,7 @@ async function validatePublicHttpUrl(raw) {
       throw new Error(
         'Le domaine ne pointe pas uniquement vers des adresses IP publiques.'
       );
-     }
+    }
   }
 
   return target;
@@ -176,7 +182,7 @@ async function fetchPlaylistWithRedirects(rawUrl) {
         redirect: 'manual',
         signal: controller.signal,
         headers: {
-          'User-Agent': 'IPTV Smarters',
+          'User-Agent': 'VLC/3.0.20 LibVLC/3.0.20',
           'Accept':
             'audio/x-mpegurl, application/vnd.apple.mpegurl, text/plain, */*'
         }
@@ -186,9 +192,7 @@ async function fetchPlaylistWithRedirects(rawUrl) {
         const location = response.headers.get('location');
 
         if (!location) {
-          throw new Error(
-            'Redirection invalide du serveur de playlist.'
-          );
+          throw new Error('Redirection invalide du serveur de playlist.');
         }
 
         if (redirects === MAX_REDIRECTS) {
@@ -204,35 +208,16 @@ async function fetchPlaylistWithRedirects(rawUrl) {
         continue;
       }
 
-      console.log('[KML] DIAGNOSTIC FOURNISSEUR',   {
-         status: response.status,
-         statusText: response.statusText,
-         url: target.origin + target.pathname,
-         contentType: response.headers.get('content-type'),
-         server: response.headers.get('server'),
-         location: response.headers.get('location'),
-          via: response.headers.get('via')
-      });
+      console.log('[KML] Réponse distante reçue', response.status);
 
       if (!response.ok) {
         let errorBody = '';
 
-      try {
-
-         errorBody = await response.text();
-
-         console.log(
-           '[KML] BODY PREVIEW:',
-           errorBody.substring(0, 2000)
-         );
-
-         errorBody = errorBody.slice(0, 1000);
-
-       } catch {
-
-         errorBody = '(corps de réponse illisible)';
-
-      }
+        try {
+          errorBody = (await response.text()).slice(0, 1000);
+        } catch {
+          errorBody = '(corps de réponse illisible)';
+        }
 
         console.error('[KML] Diagnostic réponse distante :', {
           status: response.status,
@@ -270,9 +255,7 @@ async function fetchPlaylistWithRedirects(rawUrl) {
 
           if (total > MAX_BYTES) {
             await reader.cancel();
-            throw new Error(
-              'La playlist dépasse la limite de 25 Mo.'
-            );
+            throw new Error('La playlist dépasse la limite de 25 Mo.');
           }
 
           chunks.push(Buffer.from(value));
@@ -308,9 +291,7 @@ async function fetchPlaylistWithRedirects(rawUrl) {
     }
   }
 
-  throw new Error(
-    'Impossible de suivre les redirections de la playlist.'
-  );
+  throw new Error('Impossible de suivre les redirections de la playlist.');
 }
 
 app.get('/', (req, res) => {
@@ -326,51 +307,53 @@ app.get('/health', (req, res) => {
   res.json({ status: 'ok' });
 });
 
-app.post('/api/playlist', requireApiKey, async (req, res) => {
-  const playlistUrl =
-    typeof req.body?.url === 'string'
-      ? req.body.url.trim()
-      : '';
+app.post(
+  '/api/playlist',
+  requireApiKey,
+  rateLimitApi,
+  async (req, res) => {
+    const playlistUrl =
+      typeof req.body?.url === 'string'
+        ? req.body.url.trim()
+        : '';
 
-  if (!playlistUrl || playlistUrl.length > 4096) {
-    return res
-      .status(400)
-      .type('text/plain')
-      .send('URL de playlist absente ou trop longue.');
+    if (!playlistUrl || playlistUrl.length > 4096) {
+      return res
+        .status(400)
+        .type('text/plain')
+        .send('URL de playlist absente ou trop longue.');
+    }
+
+    try {
+      const content = await fetchPlaylistWithRedirects(playlistUrl);
+
+      res.set('Cache-Control', 'no-store');
+
+      return res
+        .status(200)
+        .type('text/plain; charset=utf-8')
+        .send(content);
+
+    } catch (error) {
+      const message =
+        error instanceof Error ? error.message : 'Erreur inconnue.';
+
+      const status =
+        /URL invalide|autorisées|non autorisée|introuvable|adresse IP/i.test(message)
+          ? 400
+          : 502;
+
+      console.error(`Playlist proxy failed: ${message}`);
+
+      return res
+        .status(status)
+        .type('text/plain; charset=utf-8')
+        .send(message);
+    }
   }
-
-  try {
-    const content = await fetchPlaylistWithRedirects(playlistUrl);
-
-    res.set('Cache-Control', 'no-store');
-
-    return res
-      .status(200)
-      .type('text/plain; charset=utf-8')
-      .send(content);
-
-  } catch (error) {
-    const message =
-      error instanceof Error
-        ? error.message
-        : 'Erreur inconnue.';
-
-    const status =
-      /URL invalide|autorisées|non autorisée|introuvable|adresse IP/i.test(message)
-        ? 400
-        : 502;
-
-    console.error(`Playlist proxy failed: ${message}`);
-
-    return res
-      .status(status)
-      .type('text/plain; charset=utf-8')
-      .send(message);
-  }
-});
+);
 
 app.listen(PORT, '0.0.0.0', () => {
-  console.log(
-    `KML playlist proxy listening on port ${PORT}`
-  );
+  console.log(`KML playlist proxy listening on port ${PORT}`);
 });
+
