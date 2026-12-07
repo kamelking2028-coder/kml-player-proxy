@@ -187,11 +187,11 @@ async function fetchPlaylistWithRedirects(rawUrl) {
         method: 'GET',
         redirect: 'manual',
         signal: controller.signal,
-        headers: {
-          'User-Agent': 'VLC/3.0.20 LibVLC/3.0.20',
-          'Accept':
-            'audio/x-mpegurl, application/vnd.apple.mpegurl, text/plain, */*'
-        }
+        headers:{
+              'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36',
+              'Accept':
+                   'audio/x-mpegurl, application/vnd.apple.mpegurl, text/plain, */*'
+       }
       });
 
       if ([301, 302, 303, 307, 308].includes(response.status)) {
